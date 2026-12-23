@@ -1,0 +1,167 @@
+object Form1: TForm1
+  Left = 102
+  Height = 372
+  Top = 198
+  Width = 820
+  Caption = 'AutoErrosia'
+  ClientHeight = 372
+  ClientWidth = 820
+  DesignTimePPI = 120
+  LCLVersion = '4.8.0.0'
+  OnCreate = FormCreate
+  OnDestroy = FormDestroy
+  object PanelInfo: TPanel
+    Left = 0
+    Height = 372
+    Top = 0
+    Width = 340
+    Align = alLeft
+    BevelOuter = bvNone
+    ClientHeight = 372
+    ClientWidth = 340
+    TabOrder = 0
+    object lblHeadSys: TLabel
+      Left = 8
+      Height = 20
+      Top = 8
+      Width = 60
+      Caption = 'Система'
+      Font.Style = [fsBold]
+      ParentFont = False
+    end
+    object lblComputer: TLabel
+      Left = 8
+      Height = 20
+      Top = 32
+      Width = 81
+      Caption = 'Компьютер'
+    end
+    object lblUser: TLabel
+      Left = 8
+      Height = 20
+      Top = 54
+      Width = 98
+      Caption = 'Пользователь'
+    end
+    object lblOS: TLabel
+      Left = 8
+      Height = 20
+      Top = 76
+      Width = 20
+      Caption = 'ОС'
+    end
+    object lblCpu: TLabel
+      Left = 8
+      Height = 20
+      Top = 98
+      Width = 27
+      Caption = 'CPU'
+    end
+    object lblHeadMem: TLabel
+      Left = 8
+      Height = 20
+      Top = 122
+      Width = 153
+      Caption = 'Оперативная память'
+      Font.Style = [fsBold]
+      ParentFont = False
+    end
+    object lblMemTotal: TLabel
+      Left = 8
+      Height = 20
+      Top = 144
+      Width = 75
+      Caption = 'Всего RAM'
+    end
+    object lblMemFree: TLabel
+      Left = 8
+      Height = 20
+      Top = 166
+      Width = 106
+      Caption = 'Свободно RAM'
+    end
+    object lblMemLoad: TLabel
+      Left = 8
+      Height = 20
+      Top = 188
+      Width = 96
+      Caption = 'Загрузка RAM'
+    end
+    object lblAppMem: TLabel
+      Left = 8
+      Height = 20
+      Top = 210
+      Width = 60
+      Caption = 'Процесс'
+    end
+    object lblHeadCfg: TLabel
+      Left = 8
+      Height = 20
+      Top = 234
+      Width = 108
+      Caption = 'Конфигурация'
+      Font.Style = [fsBold]
+      ParentFont = False
+    end
+    object lblCfgPath: TLabel
+      Left = 8
+      Height = 40
+      Top = 256
+      Width = 320
+      AutoSize = False
+      Caption = 'config.ini'
+      WordWrap = True
+    end
+  end
+  object PanelLog: TPanel
+    Left = 340
+    Height = 372
+    Top = 0
+    Width = 480
+    Align = alClient
+    BevelOuter = bvNone
+    ClientHeight = 372
+    ClientWidth = 480
+    TabOrder = 1
+    object lblLogHead: TLabel
+      Left = 0
+      Height = 20
+      Top = 0
+      Width = 480
+      Align = alTop
+      Caption = 'Лог'
+      Font.Style = [fsBold]
+      ParentFont = False
+    end
+    object Memo1: TMemo
+      Left = 0
+      Height = 352
+      Top = 20
+      Width = 480
+      Align = alClient
+      Font.Name = 'Consolas'
+      Lines.Strings = (
+        'Memo1'
+      )
+      ParentFont = False
+      ReadOnly = True
+      ScrollBars = ssAutoVertical
+      TabOrder = 0
+    end
+  end
+  object Timer1: TTimer
+    OnTimer = Timer1Timer
+    Left = 192
+    Top = 152
+  end
+  object TimerInfo: TTimer
+    OnTimer = TimerInfoTimer
+    Left = 168
+    Top = 16
+  end
+  object TimerTest: TTimer
+    OnTimer = TimerTestTimer
+    Left = 264
+    Top = 48
+  end
+end
