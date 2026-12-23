@@ -50,6 +50,8 @@ const
   NIF_MESSAGE = $00000001;
   NIF_ICON = $00000002;
   NIF_TIP = $00000004;
+  RT_GROUP_ICON = PWideChar(10);
+  LR_SHARED = 0;
 
 type
   TNotifyIconDataX = packed record
@@ -59,15 +61,31 @@ type
     uFlags: UINT;
     uCallbackMessage: UINT;
     hIcon: HICON;
-    szTip: array[0..127] of WideChar;
+    szTip: array[0..63] of AnsiChar;
     State: DWORD;
     StateFlags: DWORD;
-    Guid: array[0..15] of Byte;
-    TaskBarCreated: ULONGLONG;
+    SafeProcessBase: DWORD;
+    NoRoamGate: DWORD;
+    TiledName: array[0..259] of AnsiChar;
   end;
 
-function Shell_NotifyIconW(dwMessage: DWORD; lpData: Pointer): BOOL; stdcall;
-  external 'shell32' name 'Shell_NotifyIconW';
+function Shell_NotifyIconA(dwMessage: DWORD; lpData: Pointer): BOOL; stdcall;
+  external 'shell32' name 'Shell_NotifyIconA';
+
+function LoadImageW(hinst: HINST; lptilename: PWideChar; lptype: PWideChar;
+  cx, cy, fuLoad: UINT): HICON; stdcall; external 'user32' name 'LoadImageW';
+
+type
+  TSeqStep = record
+    Title: string;
+    Match: string;
+    Pause: Integer;
+    PostDelay: Integer;
+    Keys: TList;
+    LogState: Boolean;
+    ClickOK: Boolean;
+  end;
+  TSeqStepPtr = ^TSeqStep;
 
 type
 
@@ -106,14 +124,29 @@ type
     BaudRate: DWORD;
     SlaveID: Byte;
     RegAddr, TriggerValue, ResetValue, PollInterval, ActivateDelay, KeyDelay, MaxLogLines: Word;
+    TriggerMask, ReadyBit: Word;
     TestRunOnStart: Boolean;
     RunEverySec: Word;
     AllowClose: Boolean;
     TrayData: TNotifyIconDataX;
     TrayMenu: TPopupMenu;
     KeyList: TList;
+    SeqSteps: TList;
+    ProcessedWins: TList;
+    ScanTimer: TTimer;
+    ScanInterval: Integer;
+    ScanBusy: Boolean;
+    hSmallIcon: HICON;
+    procedure CenterOnPrimaryMonitor;
     procedure LoadConfig;
     procedure Log(const Msg: string);
+    procedure SleepUI(Ms: Integer);
+    procedure LogControlStates(hWin: HWND; const Title: string);
+    procedure ProcessWindow(const Step: TSeqStep; hWin: HWND);
+    procedure PurgeProcessed;
+    procedure ScanPass;
+    procedure TimerScanTimer(Sender: TObject);
+    procedure ExecuteLegacy;
     procedure UpdateSysInfo;
     procedure UpdateMemInfo;
     procedure CreateTray;
@@ -138,6 +171,130 @@ implementation
 
 {$R *.lfm}
 
+const
+  BM_GETCHECK_MSG = $00F0;
+  BM_CLICK_MSG = $00F5;
+  BSC_GROUPBOX = $7;
+
+var
+  gSearchTitle: string;
+  gSearchExact: Boolean;
+  gFoundWin: HWND;
+
+// Текст контрола (GetWindowText через SendMessageTimeout, не зависает при занятом GUI-потоке)
+function ControlText(h: HWND): string;
+var
+  buf: array[0..255] of WideChar;
+begin
+  FillChar(buf, SizeOf(buf), 0);
+  SendMessageTimeoutW(h, WM_GETTEXT, 255, LPARAM(@buf[0]), SMTO_ABORTIFHUNG, 300, nil);
+  Result := buf;
+end;
+
+function ControlClass(h: HWND): string;
+var
+  buf: array[0..255] of WideChar;
+begin
+  FillChar(buf, SizeOf(buf), 0);
+  GetClassNameW(h, buf, 256);
+  Result := buf;
+end;
+
+function CollectChildCB(h: HWND; lparam: LPARAM): BOOL; stdcall;
+begin
+  TList(lparam).Add(Pointer(h));
+  Result := True;
+end;
+
+function CollectChilds(hWin: HWND): TList;
+begin
+  Result := TList.Create;
+  EnumChildWindows(hWin, @CollectChildCB, LPARAM(Result));
+end;
+
+function EnumTitleCB(h: HWND; lparam: LPARAM): BOOL; stdcall;
+var
+  t: string;
+begin
+  Result := True;
+  if not IsWindowVisible(h) then
+    Exit;
+  t := ControlText(h);
+  if gSearchExact then
+  begin
+    if t = gSearchTitle then
+    begin
+      gFoundWin := h;
+      Result := False;
+    end;
+  end
+  else if Pos(gSearchTitle, t) > 0 then
+  begin
+    gFoundWin := h;
+    Result := False;
+  end;
+end;
+
+// Поиск верхнеуровневого окна: exact = точный заголовок (FindWindow + обход),
+// contains = заголовок содержит строку
+function FindByTitle(const Title: string; Exact: Boolean): HWND;
+begin
+  Result := 0;
+  if Exact then
+  begin
+    Result := FindWindow(nil, PChar(Title));
+    if Result <> 0 then
+      Exit;
+  end;
+  gSearchTitle := Title;
+  gSearchExact := Exact;
+  gFoundWin := 0;
+  EnumWindows(@EnumTitleCB, 0);
+  Result := gFoundWin;
+end;
+
+// Кнопка OK в окне: точная 'OK', затем containing 'OK', затем первая кнопка;
+// groupbox (BSC_GROUPBOX) не считается кнопкой
+function FindButtonOK(hWin: HWND): HWND;
+var
+  lst: TList;
+  i: Integer;
+  h: HWND;
+  cap: string;
+  best, cand, first: HWND;
+begin
+  Result := 0;
+  lst := CollectChilds(hWin);
+  try
+    best := 0;
+    cand := 0;
+    first := 0;
+    for i := 0 to lst.Count - 1 do
+    begin
+      h := HWND(lst[i]);
+      if ControlClass(h) <> 'Button' then
+        Continue;
+      if ((GetWindowLong(h, GWL_STYLE) and $F) = BSC_GROUPBOX) then
+        Continue;
+      cap := UpperCase(ControlText(h));
+      if first = 0 then
+        first := h;
+      if (best = 0) and (cap = 'OK') then
+        best := h;
+      if (cand = 0) and (Pos('OK', cap) > 0) then
+        cand := h;
+    end;
+    if best <> 0 then
+      Result := best
+    else if cand <> 0 then
+      Result := cand
+    else
+      Result := first;
+  finally
+    lst.Free;
+  end;
+end;
+
 // Расчет контрольной суммы Modbus CRC-16
 function CalcCRC16(const Data: array of Byte; Len: Integer): Word;
 var
@@ -157,6 +314,26 @@ begin
     end;
   end;
   Result := crc;
+end;
+
+// Расшифровка регистра состояния: бит0 = вход 1, ..., бит ReadyBit = сигнал готовности
+function BitsToString(Value: Word; ReadyBit: Integer): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 0 to 15 do
+    if (Value and (1 shl i)) <> 0 then
+    begin
+      if Result <> '' then
+        Result := Result + ', ';
+      if i = ReadyBit then
+        Result := Result + 'готовность'
+      else
+        Result := Result + 'вход ' + IntToStr(i + 1);
+    end;
+  if Result = '' then
+    Result := '0 (входы не активны)';
 end;
 
 function FmtMB(const Bytes: Int64): string;
@@ -201,6 +378,28 @@ begin
     if (VK >= Ord('A')) and (VK <= Ord('Z')) then Result := Chr(VK)
     else if (VK >= Ord('0')) and (VK <= Ord('9')) then Result := Chr(VK)
     else Result := '$' + IntToHex(VK, 2);
+  end;
+end;
+
+// Список клавиш из строки '1,2,3,4' (парсинг как в ParseKeyToken)
+function ParseKeyList(const S: string): TList;
+var
+  tokens: TStringList;
+  i, code: Integer;
+begin
+  Result := TList.Create;
+  tokens := TStringList.Create;
+  try
+    tokens.Delimiter := ',';
+    tokens.DelimitedText := S;
+    for i := 0 to tokens.Count - 1 do
+    begin
+      code := ParseKeyToken(tokens[i]);
+      if code <> 0 then
+        Result.Add(Pointer(NativeInt(code)));
+    end;
+  finally
+    tokens.Free;
   end;
 end;
 
@@ -263,10 +462,14 @@ begin
 
   if ReadFile(hCom, Resp, 7, BytesRead, nil) and (BytesRead = 7) then
   begin
-    if (Resp[0] = ASlaveID) and (Resp[1] = $03) then
+    if (Resp[0] = ASlaveID) and (Resp[1] = $03) and (Resp[2] = 2) then
     begin
-      Value := (Word(Resp[3]) shl 8) or Resp[4];
-      Result := True;
+      crc := CalcCRC16(Resp, 5);
+      if (Resp[5] = Lo(crc)) and (Resp[6] = Hi(crc)) then
+      begin
+        Value := (Word(Resp[3]) shl 8) or Resp[4];
+        Result := True;
+      end;
     end;
   end;
 end;
@@ -300,7 +503,13 @@ begin
   WriteFile(hCom, Req, 8, Written, nil);
 
   if ReadFile(hCom, Resp, 8, BytesRead, nil) and (BytesRead = 8) then
-    Result := (Resp[0] = ASlaveID) and (Resp[1] = $06);
+  begin
+    crc := CalcCRC16(Resp, 6);
+    Result := (Resp[0] = ASlaveID) and (Resp[1] = $06)
+      and (Resp[2] = Hi(ARegAddr)) and (Resp[3] = Lo(ARegAddr))
+      and (Resp[4] = Hi(AValue)) and (Resp[5] = Lo(AValue))
+      and (Resp[6] = Lo(crc)) and (Resp[7] = Hi(crc));
+  end;
 end;
 
 // Нажатие клавиши: PostMessage в целевое окно (без фокуса), иначе keybd_event
@@ -359,11 +568,188 @@ begin
   end;
 end;
 
+// Интервальная пауза с обработкой сообщений (UI не «зависает», лог обновляется)
+procedure TForm1.SleepUI(Ms: Integer);
+var
+  t0: Int64;
+begin
+  t0 := Int64(GetTickCount64);
+  while Int64(GetTickCount64) - t0 < Ms do
+  begin
+    Sleep(50);
+    Application.ProcessMessages;
+  end;
+end;
+
+// Лог состояния всех контролов окна: радиокнопки/чекбоксы [x]/[ ], поля Edit, метки
+procedure TForm1.LogControlStates(hWin: HWND; const Title: string);
+var
+  lst: TList;
+  i: Integer;
+  h: HWND;
+  cls, txt: string;
+  st: NativeInt;
+begin
+  lst := CollectChilds(hWin);
+  try
+    Log('Состояние окна "' + Title + '" (' + IntToStr(lst.Count) + ' эл.):');
+    for i := 0 to lst.Count - 1 do
+    begin
+      h := HWND(lst[i]);
+      cls := ControlClass(h);
+      txt := ControlText(h);
+      if cls = 'Button' then
+      begin
+        if ((GetWindowLong(h, GWL_STYLE) and $F) = BSC_GROUPBOX) then
+          Continue;
+        st := NativeInt(SendMessageTimeoutW(h, BM_GETCHECK_MSG, 0, 0, SMTO_ABORTIFHUNG, 300, nil));
+        if st = 1 then
+          Log('  [x] ' + txt)
+        else
+          Log('  [ ] ' + txt);
+      end
+      else if cls = 'Edit' then
+        Log('  поле: "' + txt + '"')
+      else if cls = 'Static' then
+        Log('  метка: "' + txt + '"');
+    end;
+  finally
+    lst.Free;
+  end;
+end;
+
+// Обработка найденного окна: лог состояний, пауза из ini, клавиши, клик OK (иначе ENTER)
+procedure TForm1.ProcessWindow(const Step: TSeqStep; hWin: HWND);
+var
+  hOK: HWND;
+  i: Integer;
+  VK: Byte;
+begin
+  Log('Окно "' + Step.Title + '" найдено, класс "' + ControlClass(hWin) + '"');
+
+  if Step.LogState then
+    LogControlStates(hWin, Step.Title);
+
+  if Step.Pause > 0 then
+  begin
+    Log('Пауза ' + IntToStr(Step.Pause) + ' мс перед нажатием (' + Step.Title + ')');
+    SleepUI(Step.Pause);
+  end;
+
+  for i := 0 to Step.Keys.Count - 1 do
+  begin
+    VK := Byte(PtrUInt(Step.Keys[i]));
+    PressKey(VK, hWin);
+    Log('Нажата клавиша ' + KeyName(VK) + ' (' + Step.Title + ')');
+    if i < Step.Keys.Count - 1 then
+      SleepUI(KeyDelay);
+  end;
+
+  if Step.ClickOK then
+  begin
+    hOK := FindButtonOK(hWin);
+    if hOK <> 0 then
+    begin
+      PostMessage(hOK, BM_CLICK_MSG, 0, 0);
+      Log('Нажата кнопка OK в окне "' + Step.Title + '"');
+    end
+    else
+    begin
+      PressKey($0D, hWin);
+      Log('Кнопка OK в окне "' + Step.Title + '" не найдена — нажат ENTER');
+    end;
+  end;
+
+  if Step.PostDelay > 0 then
+    SleepUI(Step.PostDelay);
+end;
+
+// Убираем из списка закрытые окна — новое окно (новый хэндл) будет обработан заново
+procedure TForm1.PurgeProcessed;
+var
+  i: Integer;
+begin
+  i := ProcessedWins.Count - 1;
+  while i >= 0 do
+  begin
+    if not IsWindow(HWND(ProcessedWins[i])) then
+      ProcessedWins.Delete(i);
+    Dec(i);
+  end;
+end;
+
+// Проход сканирования: найти каждое окно из списка и обработать, если оно ещё не обработано
+// ScanBusy — защита от рекурсии: паузы внутри обработки крутят ProcessMessages,
+// скан-таймер не должен перезапустить проход
+procedure TForm1.ScanPass;
+var
+  i: Integer;
+  sp: TSeqStepPtr;
+  hWin: HWND;
+begin
+  if ScanBusy then
+    Exit;
+  ScanBusy := True;
+  try
+    PurgeProcessed;
+    for i := 0 to SeqSteps.Count - 1 do
+    begin
+      sp := TSeqStepPtr(SeqSteps[i]);
+      hWin := FindByTitle(sp^.Title, sp^.Match = 'exact');
+      if (hWin = 0) or not IsWindowVisible(hWin) then
+        Continue;
+      if ProcessedWins.IndexOf(Pointer(hWin)) >= 0 then
+        Continue;
+      ProcessWindow(sp^, hWin);
+      ProcessedWins.Add(Pointer(hWin));
+    end;
+  finally
+    ScanBusy := False;
+  end;
+end;
+
+procedure TForm1.TimerScanTimer(Sender: TObject);
+begin
+  ScanPass;
+end;
+
+// Позиционирование формы по центру первого монитора (1024x768 на станке)
+procedure TForm1.CenterOnPrimaryMonitor;
+var
+  scrW, scrH: Integer;
+begin
+  scrW := GetSystemMetrics(SM_CXSCREEN);
+  scrH := GetSystemMetrics(SM_CYSCREEN);
+  if (scrW <= 0) or (scrH <= 0) then
+    Exit;
+  Position := poDesigned;
+  if Width > scrW then
+    Width := scrW;
+  if Height > scrH then
+    Height := scrH;
+  Left := (scrW - Width) div 2;
+  Top := (scrH - Height) div 2;
+  if Left < 0 then
+    Left := 0;
+  if Top < 0 then
+    Top := 0;
+end;
+
+// Загрузка 16x16 иконки приложения (классический формат — читается в XP)
+function LoadSmallAppIcon: HICON;
+begin
+  Result := LoadImageW(0, 'MAINICON', RT_GROUP_ICON, 16, 16, LR_SHARED);
+  if Result = 0 then
+    Result := LoadImageW(0, 'MAINICON', RT_GROUP_ICON, 32, 32, LR_SHARED);
+  if Result = 0 then
+    Result := LoadIcon(0, IDI_APPLICATION);
+end;
+
 // Загрузка параметров из config.ini
 procedure TForm1.CreateTray;
 var
   mi: TMenuItem;
-  sTip: string;
+  sTip: AnsiString;
   i: Integer;
 begin
   TrayMenu := TPopupMenu.Create(Self);
@@ -379,20 +765,21 @@ begin
   mi.OnClick := @TrayExitClick;
   TrayMenu.Items.Add(mi);
 
+  hSmallIcon := LoadSmallAppIcon;
+  SendMessage(Handle, WM_SETICON, ICON_SMALL, hSmallIcon);
+
   FillChar(TrayData, SizeOf(TrayData), 0);
   TrayData.cbSize := SizeOf(TrayData);
   TrayData.Wnd := Self.Handle;
   TrayData.uID := 1;
   TrayData.uFlags := NIF_MESSAGE or NIF_ICON or NIF_TIP;
   TrayData.uCallbackMessage := WM_TRAYMSG;
-  TrayData.hIcon := Application.Icon.Handle;
-  if TrayData.hIcon = 0 then
-    TrayData.hIcon := LoadIcon(0, IDI_APPLICATION);
-  sTip := 'AutoErrosia — правый клик: меню';
+  TrayData.hIcon := hSmallIcon;
+  sTip := 'AutoErrosia';
   for i := 0 to Length(sTip) - 1 do
-    TrayData.szTip[i] := WideChar(sTip[i]);
+    TrayData.szTip[i] := AnsiChar(sTip[i]);
   TrayData.szTip[Length(sTip)] := #0;
-  Shell_NotifyIconW(NIM_ADD, @TrayData);
+  Shell_NotifyIconA(NIM_ADD, @TrayData);
 end;
 
 procedure TForm1.RemoveTray;
@@ -459,6 +846,8 @@ var
   ini: TIniFile;
   tokens: TStringList;
   i, code: Integer;
+  sec: string;
+  sp: TSeqStepPtr;
 begin
   ConfigFile := ExtractFilePath(ParamStr(0)) + 'config.ini';
   KeyList.Clear;
@@ -471,6 +860,10 @@ begin
     TriggerValue := ini.ReadInteger('Serial', 'TriggerValue', 1);
     ResetValue := ini.ReadInteger('Serial', 'ResetValue', 0);
     PollInterval := ini.ReadInteger('Serial', 'PollInterval', 200);
+    ReadyBit := ini.ReadInteger('Serial', 'ReadyBit', 15);
+    TriggerMask := ini.ReadInteger('Serial', 'TriggerMask', 1 shl ReadyBit);
+    if ReadyBit > 15 then
+      ReadyBit := 15;
 
     WinTitle := ini.ReadString('Window', 'Title', 'Заголовок окна программы');
     WinClass := ini.ReadString('Window', 'Class', '');
@@ -500,6 +893,29 @@ begin
     MaxLogLines := ini.ReadInteger('Log', 'MaxLines', 2000);
     TestRunOnStart := ini.ReadBool('Test', 'RunOnStart', False);
     RunEverySec := ini.ReadInteger('Test', 'RunEverySec', 0);
+
+    ScanInterval := ini.ReadInteger('Sequence', 'ScanInterval', 200);
+    SeqSteps.Clear;
+    for i := 1 to ini.ReadInteger('Sequence', 'Count', 0) do
+    begin
+      sec := 'Step' + IntToStr(i);
+      New(sp);
+      sp^.Title := ini.ReadString(sec, 'Title', '');
+      sp^.Match := LowerCase(ini.ReadString(sec, 'Match', 'contains'));
+      sp^.Pause := ini.ReadInteger(sec, 'Pause', 1000);
+      sp^.PostDelay := ini.ReadInteger(sec, 'PostDelay', 500);
+      sp^.Keys := ParseKeyList(ini.ReadString(sec, 'Keys', ''));
+      sp^.LogState := ini.ReadBool(sec, 'LogState', True);
+      sp^.ClickOK := ini.ReadBool(sec, 'ClickOK', True);
+      if sp^.Title = '' then
+      begin
+        sp^.Keys.Free;
+        FreeMem(sp);
+        Log('Секция [' + sec + ']: пустой Title — пропущена');
+      end
+      else
+        SeqSteps.Add(sp);
+    end;
   finally
     ini.Free;
   end;
@@ -560,8 +976,17 @@ begin
     lblAppMem.Caption := 'Процесс (рабочий набор): ' + FmtMB(pm.WorkingSetSize);
 end;
 
-// Поиск окна и нажатие клавиш из конфигурации
+// Цикл: режим сканирования окон; если окон нет — старый режим [Window]/[Keys]
 procedure TForm1.ExecuteSequence;
+begin
+  if SeqSteps.Count > 0 then
+    ScanPass
+  else
+    ExecuteLegacy;
+end;
+
+// Старый режим: одно окно, клавиши из [Keys]
+procedure TForm1.ExecuteLegacy;
 var
   hTarget: HWND;
   i: Integer;
@@ -597,6 +1022,9 @@ end;
 procedure TForm1.FormCreate(Sender: TObject);
 begin
   KeyList := TList.Create;
+  SeqSteps := TList.Create;
+  ProcessedWins := TList.Create;
+  ScanBusy := False;
   LastState := 0;
   hCom := INVALID_HANDLE_VALUE;
   MaxLogLines := 2000;
@@ -605,8 +1033,17 @@ begin
   OnClose := @FormClose;
 
   LoadConfig;
+  CenterOnPrimaryMonitor;
+  Log('Монитор: ' + IntToStr(GetSystemMetrics(SM_CXSCREEN)) + 'x' +
+    IntToStr(GetSystemMetrics(SM_CYSCREEN)) + '; окно: ' + IntToStr(Left) + ',' +
+    IntToStr(Top) + ' ' + IntToStr(Width) + 'x' + IntToStr(Height));
   CreateTray;
   lblCfgPath.Caption := 'Файл: ' + ConfigFile;
+  if SeqSteps.Count > 0 then
+    Log('Режим: сканирование ' + IntToStr(SeqSteps.Count) + ' окон, интервал ' +
+      IntToStr(ScanInterval) + ' мс')
+  else
+    Log('Режим: одиночное окно "' + WinTitle + '" (Window/Keys)');
   UpdateSysInfo;
   UpdateMemInfo;
 
@@ -617,11 +1054,22 @@ begin
     Log('Порт ' + PortName + ' открыт, ' + IntToStr(BaudRate) + ' бод')
   else
     Log('Ошибка открытия порта ' + PortName);
+  Log('Modbus: slave ' + IntToStr(SlaveID) + ', регистр ' + IntToStr(RegAddr) +
+    ', маска ' + IntToHex(TriggerMask, 4) + ' (' + BitsToString(TriggerMask, ReadyBit) +
+    '), сброс ' + IntToStr(ResetValue));
 
   Timer1.Interval := PollInterval; // Опрос Modbus
   Timer1.Enabled := True;
   TimerInfo.Interval := 1000;      // Обновление информации о памяти
   TimerInfo.Enabled := True;
+
+  if SeqSteps.Count > 0 then
+  begin
+    ScanTimer := TTimer.Create(Self);
+    ScanTimer.Interval := ScanInterval;
+    ScanTimer.OnTimer := @TimerScanTimer;
+    ScanTimer.Enabled := True;
+  end;
 
   if TestRunOnStart then
   begin
@@ -643,11 +1091,22 @@ begin
 end;
 
 procedure TForm1.FormDestroy(Sender: TObject);
+var
+  i: Integer;
+  sp: TSeqStepPtr;
 begin
   RemoveTray;
   if hCom <> INVALID_HANDLE_VALUE then
     CloseHandle(hCom);
   FreeAndNil(KeyList);
+  for i := 0 to SeqSteps.Count - 1 do
+  begin
+    sp := TSeqStepPtr(SeqSteps[i]);
+    sp^.Keys.Free;
+    FreeMem(sp);
+  end;
+  FreeAndNil(SeqSteps);
+  FreeAndNil(ProcessedWins);
 end;
 
 procedure TForm1.TimerInfoTimer(Sender: TObject);
@@ -658,15 +1117,18 @@ end;
 procedure TForm1.Timer1Timer(Sender: TObject);
 var
   CurrentVal: Word;
+  Triggered: Boolean;
 begin
   CurrentVal := 0;
   if ReadModbusRegister(SlaveID, RegAddr, CurrentVal) then
   begin
-    // Срабатываем только по фронту: было не TriggerValue, стало TriggerValue
-    if (CurrentVal = TriggerValue) and (LastState <> TriggerValue) then
+    // Срабатываем по фронту: биты маски не были взведены, теперь взведены
+    Triggered := (CurrentVal and TriggerMask) = TriggerMask;
+    if Triggered and ((LastState and TriggerMask) <> TriggerMask) then
     begin
       Timer1.Enabled := False; // Останавливаем таймер на время нажатий
       try
+        Log('Сигнал готовности: ' + BitsToString(CurrentVal, ReadyBit));
         ExecuteSequence;
         if WriteModbusRegister(SlaveID, RegAddr, ResetValue) then
         begin
@@ -675,7 +1137,7 @@ begin
         end
         else
         begin
-          LastState := TriggerValue;
+          LastState := CurrentVal;
           Log('Не удалось сбросить регистр ' + IntToStr(RegAddr) +
             ' — следующее срабатывание только по новому фронту');
         end;
@@ -683,6 +1145,9 @@ begin
         Timer1.Enabled := True;
       end;
     end;
+    if CurrentVal <> LastState then
+      Log('Регистр ' + IntToStr(RegAddr) + ' = ' + IntToHex(CurrentVal, 4) +
+        ' (' + BitsToString(CurrentVal, ReadyBit) + ')');
     LastState := CurrentVal;
   end;
 end;

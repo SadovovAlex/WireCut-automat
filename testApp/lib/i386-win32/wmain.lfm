@@ -1,0 +1,36 @@
+object FormMain: TFormMain
+  Left = 200
+  Height = 200
+  Top = 200
+  Width = 440
+  Caption = 'WireCut v1.0 (main)'
+  ClientHeight = 200
+  ClientWidth = 440
+  DesignTimePPI = 120
+  LCLVersion = '4.8.0.0'
+  OnCreate = FormCreate
+  object LabelHead: TLabel
+    Left = 16
+    Height = 24
+    Top = 16
+    Width = 220
+    AutoSize = True
+    Caption = 'WireCut v1.0 (main)'
+    Font.Style = [fsBold]
+    ParentFont = False
+  end
+  object LabelStatus: TLabel
+    Left = 16
+    Height = 40
+    Top = 56
+    Width = 400
+    AutoSize = False
+    WordWrap = True
+    Caption = 'Старт'
+  end
+  object TimerShow: TTimer
+    OnTimer = TimerShowTimer
+    Left = 216
+    Top = 160
+  end
+end
